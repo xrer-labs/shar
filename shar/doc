@@ -1,0 +1,85 @@
+# SHAR change summary (updated 2026-02-12)
+
+## What changed
+- Added optional WASI preview2 execution mode (`wasi_preview2 = true`) with component model gating (`component = true`).
+- Added execution limits via `limits` for memory, fuel, wall time, and output size.
+- Added a thin OCI wrapper command: `shar oci run <bundle_dir>`.
+- Added app signing and verification:
+  - `shar sign <app_dir> --key <private_key>`
+  - `shar verify <app_dir> --pub <public_key>`
+  - `shar run <app_dir> --require-signature --pub <public_key>`
+- Added richer audit coverage for limits and verification failures.
+
+## New checks added (full list)
+### Policy schema and validation checks
+- `Policy`, `NetPolicy`, and `Limits` use `deny_unknown_fields` (unknown TOML fields are rejected).
+- `limits.memory_mb`, `limits.fuel`, `limits.wall_time_ms`, and `limits.max_output_bytes` must be greater than 0.
+- Net allow entries are validated as `host:port`:
+  - port must exist and be in valid `u16` range and not 0.
+  - host supports IPv4 or domain names.
+  - wildcard host must be `*.domain.tld` shape (not `*.com` or malformed values).
+  - malformed allowlist entries fail policy parsing.
+- Legacy `net_outbound` still maps to effective net policy for compatibility.
+
+### Runtime mode consistency checks
+- `wasi_preview2 = true` requires `component = true`.
+- `component = true` requires `wasi_preview2 = true`.
+- Preview1 remains default when preview2 flag is not enabled.
+
+### Filesystem and env checks
+- Preopen paths are canonicalized and must resolve to directories.
+- Non-directory preopen requests are denied and emitted as `policy_denied`.
+- Requested env vars that are missing on host emit `policy_denied` with capability `env`.
+
+### Limits and execution checks
+- Fuel limit is applied when `limits` is present.
+- Wall-time limit is applied with epoch interruption.
+- Memory limits are attempted through store limiter; if not representable on host, emits `limit_unenforced` for `memory`.
+- Stdout/stderr can be capped with `limits.max_output_bytes`; cap hit emits `limit_hit` kind `output`.
+- Runtime traps are classified to `limit_hit` kinds:
+  - `fuel` for out-of-fuel traps
+  - `wall_time` for interrupt traps
+
+### Signature and verification checks
+- Digest for signature is `sha256(app.wasm + policy.toml)`.
+- `shar.sig` must decode as base64 and be exactly 64 bytes.
+- Ed25519 key material must decode as base64 and be 32 bytes.
+- `--require-signature` run mode fails when signature is missing or invalid.
+- Signature failures generate `error` audit event and non-zero exit.
+
+### CLI and OCI checks
+- CLI validates flag combinations:
+  - `--require-signature` requires `--pub`
+  - `--pub` is rejected unless `--require-signature` is set
+  - unknown flags return usage error
+- OCI wrapper checks:
+  - command shape must be `shar oci run <bundle_dir>`
+  - `config.json` must parse with known fields only
+  - `shar.app_dir` and `shar.policy` must be relative paths inside bundle
+  - resolved app dir must be a directory
+  - if `shar.policy` is set, it must point to `policy.toml`
+  - `shar.policy` location must match resolved app dir
+  - fallback to `process.args[0]` when annotations are absent
+
+## Audit event changes
+- `start` now includes:
+  - `wasi_mode`
+  - `signature` (`present` or `absent`)
+  - optional `signature_verified`
+- Added events:
+  - `limit_unenforced`
+  - `limit_hit`
+  - `error`
+
+## Test coverage added/updated
+- `tests/run_preview2.rs`: preview2 component run path.
+- `tests/run_limits.rs`: output cap and wall-time limit behavior.
+- `tests/oci_run.rs`: OCI wrapper execution path.
+- `tests/require_signature.rs`: unsigned app blocked with required signature mode.
+- `src/signature.rs` tests: sign/verify success and tamper failure.
+- `src/audit.rs` tests: stable field order, run_hash presence, event order.
+
+## Dependency additions
+- `base64`
+- `ed25519-dalek`
+- `bytes`

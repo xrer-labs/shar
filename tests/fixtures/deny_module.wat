@@ -1,0 +1,16 @@
+(module
+  (type $fd_write_ty (func (param i32 i32 i32 i32) (result i32)))
+  (type $proc_exit_ty (func (param i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (type $fd_write_ty)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (type $proc_exit_ty)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "hello from wasm\n")
+  (func $_start (export "_start")
+    (i32.store (i32.const 0) (i32.const 16))
+    (i32.store (i32.const 4) (i32.const 16))
+    (drop (call $fd_write
+      (i32.const 1)
+      (i32.const 0)
+      (i32.const 1)
+      (i32.const 8)))
+    (call $proc_exit (i32.const 1))))

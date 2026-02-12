@@ -1,0 +1,32 @@
+[package]
+name = "shar"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "shar"
+path = "src/lib.rs"
+
+[[bin]]
+name = "shar"
+path = "src/main.rs"
+
+[[example]]
+name = "platform_demo"
+path = "examples/platform_demo/platform.rs"
+
+[dependencies]
+anyhow = "1.0.100"
+base64 = "0.22.1"
+bytes = "1.11.1"
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["std"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+sha2 = "0.10.9"
+toml = "0.8.23"
+wasmtime = { version = "20.0.2", default-features = false, features = ["cranelift", "component-model", "gc"] }
+wasmtime-wasi = { version = "20.0.2", default-features = false, features = ["preview1"] }
+
+[dev-dependencies]
+tempfile = "3.24.0"
+wat = "1.244.0"

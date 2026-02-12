@@ -1,0 +1,30 @@
+2026-02-05 (delivered): Added optional WASI preview2 execution mode behind `wasi_preview2 = true`
+with `component = true` gating. Added mode consistency checks so preview2 and component flags
+must be enabled together.
+
+2026-02-05 (delivered): Added execution limits (`limits.memory_mb`, `limits.fuel`,
+`limits.wall_time_ms`, `limits.max_output_bytes`) with validation (`> 0`), enforcement hooks,
+and audit events `limit_hit` / `limit_unenforced`.
+
+2026-02-05 (delivered): Added thin OCI wrapper command `shar oci run <bundle_dir>` with checks:
+- strict OCI config parsing (`deny_unknown_fields`)
+- app dir/policy annotation path validation (relative paths only)
+- `shar.policy` must point to `policy.toml` and match resolved app dir
+- fallback to `process.args[0]` when annotations are absent
+
+2026-02-05 (delivered): Added signing and verification (`shar sign`, `shar verify`) and
+`shar run --require-signature --pub ...` enforcement with audit error reporting on missing/invalid
+signatures.
+
+2026-02-12 (documentation sync): Expanded docs to include all currently implemented checks:
+- policy/limits/net allowlist validation
+- runtime mode consistency checks
+- filesystem preopen directory checks
+- env availability denials in audit
+- CLI flag combination validation
+- output cap and limit trap classification behavior
+
+Next roadmap items (not fully delivered yet):
+1. Enforce `net.allow` host/port allowlist at runtime (currently emits `net_unenforced`).
+2. Make wall-time limit tests deterministic in CI (current wall-time test remains ignored).
+3. Add explicit CLI command for key generation to reduce external key handling friction.
