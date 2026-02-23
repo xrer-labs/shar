@@ -1,12 +1,11 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use bytes::{Bytes, BytesMut};
-use sha2::{Digest, Sha256};
 use wasmtime::component::{Component, Linker as ComponentLinker};
 use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Trap};
 use wasmtime_wasi::pipe::{MemoryInputPipe, MemoryOutputPipe};
@@ -18,6 +17,7 @@ use wasmtime_wasi::{
 };
 
 use crate::audit::{AuditEvent, AuditLog};
+use crate::hash::compute_run_hash;
 use crate::policy::{Limits, NetOutbound, NetPolicy, Policy};
 use crate::signature::{verify_for_run, VerificationOptions};
 
@@ -33,65 +33,38 @@ struct PreopenSpec<'a> {
 }
 
 #[derive(Clone)]
-enum OutputPipe {
-    Memory(MemoryOutputPipe),
-    Limited(LimitedOutputPipe),
+struct OutputPipe {
+    limit: usize,
+    state: Arc<Mutex<StreamingOutputState>>,
+}
+
+struct StreamingOutputState {
+    buffer: BytesMut,
+    written: usize,
+    hit: bool,
+    log: Arc<Mutex<AuditLog>>,
+    run_hash: String,
+    is_stdout: bool,
+    last_newline_idx: usize,
 }
 
 impl OutputPipe {
-    fn new(limit: Option<usize>) -> Self {
-        match limit {
-            Some(limit) => OutputPipe::Limited(LimitedOutputPipe::new(limit)),
-            None => OutputPipe::Memory(MemoryOutputPipe::new(1 << 20)),
-        }
-    }
-
-    fn contents(&self) -> Vec<u8> {
-        match self {
-            OutputPipe::Memory(pipe) => pipe.contents().to_vec(),
-            OutputPipe::Limited(pipe) => pipe.contents(),
-        }
-    }
-
-    fn limit_hit(&self) -> bool {
-        match self {
-            OutputPipe::Memory(_) => false,
-            OutputPipe::Limited(pipe) => pipe.limit_hit(),
-        }
-    }
-}
-
-impl StdoutStream for OutputPipe {
-    fn stream(&self) -> Box<dyn HostOutputStream> {
-        match self {
-            OutputPipe::Memory(pipe) => pipe.stream(),
-            OutputPipe::Limited(pipe) => pipe.stream(),
-        }
-    }
-
-    fn isatty(&self) -> bool {
-        false
-    }
-}
-
-#[derive(Clone)]
-struct LimitedOutputPipe {
-    limit: usize,
-    state: Arc<Mutex<LimitedOutputState>>,
-}
-
-struct LimitedOutputState {
-    buffer: BytesMut,
-    hit: bool,
-}
-
-impl LimitedOutputPipe {
-    fn new(limit: usize) -> Self {
+    fn new(
+        limit: Option<usize>,
+        log: Arc<Mutex<AuditLog>>,
+        run_hash: String,
+        is_stdout: bool,
+    ) -> Self {
         Self {
-            limit,
-            state: Arc::new(Mutex::new(LimitedOutputState {
+            limit: limit.unwrap_or(usize::MAX),
+            state: Arc::new(Mutex::new(StreamingOutputState {
                 buffer: BytesMut::new(),
+                written: 0,
                 hit: false,
+                log,
+                run_hash,
+                is_stdout,
+                last_newline_idx: 0,
             })),
         }
     }
@@ -103,11 +76,37 @@ impl LimitedOutputPipe {
     fn limit_hit(&self) -> bool {
         self.state.lock().unwrap().hit
     }
+
+    fn flush_remaining(&self) {
+        let mut state = self.state.lock().unwrap();
+        let start = state.last_newline_idx;
+        if start < state.buffer.len() {
+            let mut line = String::from_utf8_lossy(&state.buffer[start..]).to_string();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+            if !line.is_empty() {
+                let event = if state.is_stdout {
+                    AuditEvent::Stdout {
+                        run_hash: state.run_hash.clone(),
+                        line,
+                    }
+                } else {
+                    AuditEvent::Stderr {
+                        run_hash: state.run_hash.clone(),
+                        line,
+                    }
+                };
+                let _ = state.log.lock().unwrap().push(event);
+            }
+            state.last_newline_idx = state.buffer.len();
+        }
+    }
 }
 
-impl StdoutStream for LimitedOutputPipe {
+impl StdoutStream for OutputPipe {
     fn stream(&self) -> Box<dyn HostOutputStream> {
-        Box::new(LimitedOutputStream {
+        Box::new(StreamingOutputStream {
             limit: self.limit,
             state: Arc::clone(&self.state),
         })
@@ -118,28 +117,51 @@ impl StdoutStream for LimitedOutputPipe {
     }
 }
 
-struct LimitedOutputStream {
+struct StreamingOutputStream {
     limit: usize,
-    state: Arc<Mutex<LimitedOutputState>>,
+    state: Arc<Mutex<StreamingOutputState>>,
 }
 
-impl HostOutputStream for LimitedOutputStream {
+impl HostOutputStream for StreamingOutputStream {
     fn write(&mut self, bytes: Bytes) -> Result<(), wasmtime_wasi::StreamError> {
         let mut state = self.state.lock().unwrap();
         if state.hit {
             return Ok(());
         }
-        let written = state.buffer.len();
-        if written >= self.limit {
+        let remaining = self.limit - state.written;
+        let chunk = if bytes.len() > remaining {
             state.hit = true;
-            return Ok(());
-        }
-        let remaining = self.limit - written;
-        if bytes.len() > remaining {
-            state.buffer.extend_from_slice(&bytes[..remaining]);
-            state.hit = true;
+            &bytes[..remaining]
         } else {
-            state.buffer.extend_from_slice(bytes.as_ref());
+            bytes.as_ref()
+        };
+        state.written += chunk.len();
+        let start_idx = state.buffer.len();
+        state.buffer.extend_from_slice(chunk);
+
+        let mut idx = start_idx;
+        while let Some(relative_idx) = state.buffer[idx..].iter().position(|&b| b == b'\n') {
+            let newline_idx = idx + relative_idx;
+            let mut line =
+                String::from_utf8_lossy(&state.buffer[state.last_newline_idx..newline_idx])
+                    .to_string();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+            let event = if state.is_stdout {
+                AuditEvent::Stdout {
+                    run_hash: state.run_hash.clone(),
+                    line,
+                }
+            } else {
+                AuditEvent::Stderr {
+                    run_hash: state.run_hash.clone(),
+                    line,
+                }
+            };
+            let _ = state.log.lock().unwrap().push(event);
+            state.last_newline_idx = newline_idx + 1;
+            idx = state.last_newline_idx;
         }
         Ok(())
     }
@@ -154,7 +176,7 @@ impl HostOutputStream for LimitedOutputStream {
 }
 
 #[wasmtime_wasi::async_trait]
-impl Subscribe for LimitedOutputStream {
+impl Subscribe for StreamingOutputStream {
     async fn ready(&mut self) {}
 }
 
@@ -165,7 +187,7 @@ enum LimitHitKind {
 }
 
 struct LimitState {
-    wall_time_done: Option<Arc<AtomicBool>>,
+    wall_time_done: Option<Arc<(Mutex<bool>, Condvar)>>,
     unenforced: Vec<&'static str>,
 }
 
@@ -179,11 +201,11 @@ impl LimitState {
 }
 
 struct WallTimeGuard {
-    done: Option<Arc<AtomicBool>>,
+    done: Option<Arc<(Mutex<bool>, Condvar)>>,
 }
 
 impl WallTimeGuard {
-    fn new(done: Option<Arc<AtomicBool>>) -> Self {
+    fn new(done: Option<Arc<(Mutex<bool>, Condvar)>>) -> Self {
         Self { done }
     }
 }
@@ -191,7 +213,10 @@ impl WallTimeGuard {
 impl Drop for WallTimeGuard {
     fn drop(&mut self) {
         if let Some(done) = &self.done {
-            done.store(true, Ordering::SeqCst);
+            let (lock, cvar) = &**done;
+            let mut finished = lock.lock().unwrap();
+            *finished = true;
+            cvar.notify_one();
         }
     }
 }
@@ -209,10 +234,25 @@ pub struct RunResult {
     pub exit_code: i32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OptFormat {
+    Jsonl,
+    Human,
+}
+
+impl Default for OptFormat {
+    fn default() -> Self {
+        Self::Jsonl
+    }
+}
+
 #[derive(Default)]
 pub struct RunOptions {
     pub stdin: Vec<u8>,
     pub verification: Option<VerificationOptions>,
+    pub format: OptFormat,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
 }
 
 impl From<Option<VerificationOptions>> for RunOptions {
@@ -220,6 +260,9 @@ impl From<Option<VerificationOptions>> for RunOptions {
         Self {
             stdin: Vec::new(),
             verification: value,
+            format: OptFormat::default(),
+            args: Vec::new(),
+            env: Vec::new(),
         }
     }
 }
@@ -229,6 +272,9 @@ impl From<VerificationOptions> for RunOptions {
         Self {
             stdin: Vec::new(),
             verification: Some(value),
+            format: OptFormat::default(),
+            args: Vec::new(),
+            env: Vec::new(),
         }
     }
 }
@@ -308,7 +354,7 @@ pub fn run_app_with_verification(
         .with_context(|| format!("failed to read wasm module: {}", wasm.display()))?;
     let run_hash = compute_run_hash(&wasm_bytes, policy_manifest.as_bytes());
 
-    let mut audit = AuditLog::default();
+    let audit_log = Arc::new(Mutex::new(AuditLog::new(options.format)));
     let wasi_mode = if policy.wasi_preview2 {
         "preview2"
     } else {
@@ -322,21 +368,34 @@ pub fn run_app_with_verification(
             } else {
                 "absent".to_string()
             };
-            audit.push(AuditEvent::Start {
-                run_hash: run_hash.clone(),
-                app_dir: normalize_path_for_audit(app_dir),
-                wasm: normalize_path_for_audit(&wasm),
-                wasi_mode: wasi_mode.to_string(),
-                signature,
-                signature_verified: Some(false),
-            })?;
-            audit.push(AuditEvent::Error {
-                run_hash: run_hash.clone(),
-                reason: format!("{err:#}"),
-            })?;
-            audit.push(AuditEvent::Exit { run_hash, code: 1 })?;
+            {
+                let mut audit = audit_log.lock().unwrap();
+                let _ = audit.push(AuditEvent::Start {
+                    run_hash: run_hash.clone(),
+                    app_dir: normalize_path_for_audit(app_dir),
+                    wasm: normalize_path_for_audit(&wasm),
+                    wasi_mode: wasi_mode.to_string(),
+                    signature,
+                    signature_verified: Some(false),
+                });
+                let _ = audit.push(AuditEvent::Error {
+                    run_hash: run_hash.clone(),
+                    reason: format!("{err:#}"),
+                });
+                let _ = audit.push(AuditEvent::Exit {
+                    run_hash: run_hash.clone(),
+                    code: 1,
+                });
+            }
+            let audit_jsonl = Arc::try_unwrap(audit_log)
+                .unwrap()
+                .into_inner()
+                .unwrap()
+                .lines
+                .join("\n")
+                + "\n";
             return Ok(RunResult {
-                audit_jsonl: audit.into_jsonl(),
+                audit_jsonl,
                 stdout: String::new(),
                 stderr: String::new(),
                 exit_code: 1,
@@ -346,47 +405,62 @@ pub fn run_app_with_verification(
     let net_policy = policy.effective_net();
     let limits = policy.limits.clone();
 
-    audit.push(AuditEvent::Start {
-        run_hash: run_hash.clone(),
-        app_dir: normalize_path_for_audit(app_dir),
-        wasm: normalize_path_for_audit(&wasm),
-        wasi_mode: wasi_mode.to_string(),
-        signature: if verification_result.signature_present {
-            "present".to_string()
-        } else {
-            "absent".to_string()
-        },
-        signature_verified: verification_result.verified,
-    })?;
-
-    if verification_result.verified == Some(false) {
-        audit.push(AuditEvent::Error {
+    {
+        let mut audit = audit_log.lock().unwrap();
+        let _ = audit.push(AuditEvent::Start {
             run_hash: run_hash.clone(),
-            reason: verification_result
-                .failure_reason
-                .unwrap_or_else(|| "signature verification failed".to_string()),
-        })?;
-        audit.push(AuditEvent::Exit { run_hash, code: 1 })?;
-        return Ok(RunResult {
-            audit_jsonl: audit.into_jsonl(),
-            stdout: String::new(),
-            stderr: String::new(),
-            exit_code: 1,
+            app_dir: normalize_path_for_audit(app_dir),
+            wasm: normalize_path_for_audit(&wasm),
+            wasi_mode: wasi_mode.to_string(),
+            signature: if verification_result.signature_present {
+                "present".to_string()
+            } else {
+                "absent".to_string()
+            },
+            signature_verified: verification_result.verified,
         });
-    }
-    if net_policy.outbound == NetOutbound::Allow && !net_policy.allow.is_empty() {
-        audit.push(AuditEvent::NetUnenforced {
-            run_hash: run_hash.clone(),
-            detail: "allowlist is configured but not enforceable yet".to_string(),
-        })?;
+
+        if verification_result.verified == Some(false) {
+            let _ = audit.push(AuditEvent::Error {
+                run_hash: run_hash.clone(),
+                reason: verification_result
+                    .failure_reason
+                    .clone()
+                    .unwrap_or_else(|| "signature verification failed".to_string()),
+            });
+            let _ = audit.push(AuditEvent::Exit {
+                run_hash: run_hash.clone(),
+                code: 1,
+            });
+            drop(audit);
+            let audit_jsonl = Arc::try_unwrap(audit_log)
+                .unwrap()
+                .into_inner()
+                .unwrap()
+                .lines
+                .join("\n")
+                + "\n";
+            return Ok(RunResult {
+                audit_jsonl,
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 1,
+            });
+        }
+        if net_policy.outbound == NetOutbound::Allow && !net_policy.allow.is_empty() {
+            let _ = audit.push(AuditEvent::NetUnenforced {
+                run_hash: run_hash.clone(),
+                detail: "allowlist is configured but not enforceable yet".to_string(),
+            });
+        }
     }
     let output_limit = limits
         .as_ref()
         .map(|limits| limits.max_output_bytes.try_into())
         .transpose()
         .context("limits.max_output_bytes is too large for this host")?;
-    let stdout_pipe = OutputPipe::new(output_limit);
-    let stderr_pipe = OutputPipe::new(output_limit);
+    let stdout_pipe = OutputPipe::new(output_limit, audit_log.clone(), run_hash.clone(), true);
+    let stderr_pipe = OutputPipe::new(output_limit, audit_log.clone(), run_hash.clone(), false);
 
     if policy.wasi_preview2 && !policy.component {
         return Err(anyhow!(
@@ -408,10 +482,12 @@ pub fn run_app_with_verification(
             &net_policy,
             limits.as_ref(),
             &options.stdin,
+            &options.args,
+            &options.env,
             &run_hash,
             stdout_pipe.clone(),
             stderr_pipe.clone(),
-            &mut audit,
+            &audit_log,
         )?
     } else {
         run_preview1(
@@ -422,51 +498,64 @@ pub fn run_app_with_verification(
             &net_policy,
             limits.as_ref(),
             &options.stdin,
+            &options.args,
+            &options.env,
             &run_hash,
             stdout_pipe.clone(),
             stderr_pipe.clone(),
-            &mut audit,
+            &audit_log,
         )?
     };
 
-    if let Some(limit_hit) = exit_code.limit_hit {
-        audit.push(AuditEvent::LimitHit {
+    stdout_pipe.flush_remaining();
+    stderr_pipe.flush_remaining();
+
+    {
+        let mut audit = audit_log.lock().unwrap();
+        if let Some(limit_hit) = exit_code.limit_hit {
+            let _ = audit.push(AuditEvent::LimitHit {
+                run_hash: run_hash.clone(),
+                kind: match limit_hit {
+                    LimitHitKind::Fuel => "fuel",
+                    LimitHitKind::WallTime => "wall_time",
+                }
+                .to_string(),
+            });
+        }
+        if stdout_pipe.limit_hit() || stderr_pipe.limit_hit() {
+            let _ = audit.push(AuditEvent::LimitHit {
+                run_hash: run_hash.clone(),
+                kind: "output".to_string(),
+            });
+        }
+
+        if exit_code.exit_code != 0 {
+            let _ = audit.push(AuditEvent::PolicyDenied {
+                run_hash: run_hash.clone(),
+                capability: "runtime".to_string(),
+                detail: format!("guest exited with non-zero code {}", exit_code.exit_code),
+            });
+        }
+
+        let _ = audit.push(AuditEvent::Exit {
             run_hash: run_hash.clone(),
-            kind: match limit_hit {
-                LimitHitKind::Fuel => "fuel",
-                LimitHitKind::WallTime => "wall_time",
-            }
-            .to_string(),
-        })?;
-    }
-    if stdout_pipe.limit_hit() || stderr_pipe.limit_hit() {
-        audit.push(AuditEvent::LimitHit {
-            run_hash: run_hash.clone(),
-            kind: "output".to_string(),
-        })?;
+            code: exit_code.exit_code,
+        });
     }
 
     let stdout = pipe_to_string(&stdout_pipe, "stdout")?;
     let stderr = pipe_to_string(&stderr_pipe, "stderr")?;
 
-    emit_stdio_audit(&stdout, true, &run_hash, &mut audit)?;
-    emit_stdio_audit(&stderr, false, &run_hash, &mut audit)?;
-
-    if exit_code.exit_code != 0 {
-        audit.push(AuditEvent::PolicyDenied {
-            run_hash: run_hash.clone(),
-            capability: "runtime".to_string(),
-            detail: format!("guest exited with non-zero code {}", exit_code.exit_code),
-        })?;
-    }
-
-    audit.push(AuditEvent::Exit {
-        run_hash: run_hash.clone(),
-        code: exit_code.exit_code,
-    })?;
+    let audit_jsonl = Arc::try_unwrap(audit_log)
+        .unwrap()
+        .into_inner()
+        .unwrap()
+        .lines
+        .join("\n")
+        + "\n";
 
     Ok(RunResult {
-        audit_jsonl: audit.into_jsonl(),
+        audit_jsonl,
         stdout,
         stderr,
         exit_code: exit_code.exit_code,
@@ -481,13 +570,21 @@ fn run_preview1(
     net_policy: &NetPolicy,
     limits: Option<&Limits>,
     stdin_bytes: &[u8],
+    args: &[String],
+    env_overrides: &[(String, String)],
     run_hash: &str,
     stdout_pipe: OutputPipe,
     stderr_pipe: OutputPipe,
-    audit: &mut AuditLog,
+    audit: &Arc<Mutex<AuditLog>>,
 ) -> Result<ExecutionOutcome> {
     let engine = build_engine(limits, false)
         .with_context(|| format!("failed to configure wasm engine: {}", wasm.display()))?;
+
+    let engine_clone = engine.clone();
+    let _ = ctrlc::set_handler(move || {
+        engine_clone.increment_epoch();
+    });
+
     let module = Module::from_binary(&engine, wasm_bytes)
         .with_context(|| format!("failed to load wasm module: {}", wasm.display()))?;
 
@@ -496,6 +593,8 @@ fn run_preview1(
         policy,
         net_policy,
         stdin_bytes,
+        args,
+        env_overrides,
         run_hash,
         stdout_pipe,
         stderr_pipe,
@@ -507,10 +606,10 @@ fn run_preview1(
         unenforced,
     } = apply_execution_limits(&engine, &mut store, limits)?;
     for kind in unenforced {
-        audit.push(AuditEvent::LimitUnenforced {
+        let _ = audit.lock().unwrap().push(AuditEvent::LimitUnenforced {
             run_hash: run_hash.to_string(),
             kind: kind.to_string(),
-        })?;
+        });
     }
     let _wall_time_guard = WallTimeGuard::new(wall_time_done);
 
@@ -558,12 +657,20 @@ fn run_preview2(
     net_policy: &NetPolicy,
     limits: Option<&Limits>,
     stdin_bytes: &[u8],
+    args: &[String],
+    env_overrides: &[(String, String)],
     run_hash: &str,
     stdout_pipe: OutputPipe,
     stderr_pipe: OutputPipe,
-    audit: &mut AuditLog,
+    audit: &Arc<Mutex<AuditLog>>,
 ) -> Result<ExecutionOutcome> {
     let engine = build_engine(limits, true).context("failed to configure wasm component engine")?;
+
+    let engine_clone = engine.clone();
+    let _ = ctrlc::set_handler(move || {
+        engine_clone.increment_epoch();
+    });
+
     let component = Component::from_binary(&engine, wasm_bytes)
         .with_context(|| format!("failed to load wasm component: {}", wasm.display()))?;
 
@@ -572,6 +679,8 @@ fn run_preview2(
         policy,
         net_policy,
         stdin_bytes,
+        args,
+        env_overrides,
         run_hash,
         stdout_pipe,
         stderr_pipe,
@@ -584,10 +693,10 @@ fn run_preview2(
         unenforced,
     } = apply_execution_limits(&engine, &mut store, limits)?;
     for kind in unenforced {
-        audit.push(AuditEvent::LimitUnenforced {
+        let _ = audit.lock().unwrap().push(AuditEvent::LimitUnenforced {
             run_hash: run_hash.to_string(),
             kind: kind.to_string(),
-        })?;
+        });
     }
     let _wall_time_guard = WallTimeGuard::new(wall_time_done);
 
@@ -645,9 +754,9 @@ fn run_preview2(
 fn build_engine(limits: Option<&Limits>, component: bool) -> Result<Engine> {
     let mut config = Config::new();
     config.wasm_component_model(component);
+    config.epoch_interruption(true);
     if limits.is_some() {
         config.consume_fuel(true);
-        config.epoch_interruption(true);
     }
     Engine::new(&config).context("failed to create wasm engine")
 }
@@ -657,11 +766,14 @@ fn apply_execution_limits<T: LimitStore>(
     store: &mut Store<T>,
     limits: Option<&Limits>,
 ) -> Result<LimitState> {
-    let Some(limits) = limits else {
-        return Ok(LimitState::empty());
-    };
-
     let mut state = LimitState::empty();
+
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_trap();
+
+    let Some(limits) = limits else {
+        return Ok(state);
+    };
     let memory_bytes = limits
         .memory_mb
         .checked_mul(1_048_576)
@@ -679,15 +791,16 @@ fn apply_execution_limits<T: LimitStore>(
         .context("failed to set fuel limit")?;
 
     if limits.wall_time_ms > 0 {
-        store.set_epoch_deadline(1);
-        store.epoch_deadline_trap();
-        let done = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
         let done_clone = Arc::clone(&done);
         let engine = engine.clone();
         let duration = Duration::from_millis(limits.wall_time_ms);
         let _ = std::thread::spawn(move || {
-            std::thread::sleep(duration);
-            if !done_clone.load(Ordering::SeqCst) {
+            let (lock, cvar) = &*done_clone;
+            let mut finished = lock.lock().unwrap();
+            let result = cvar.wait_timeout(finished, duration).unwrap();
+            finished = result.0;
+            if !*finished {
                 engine.increment_epoch();
             }
         });
@@ -712,14 +825,19 @@ fn build_wasi_builder(
     policy: &Policy,
     net_policy: &NetPolicy,
     stdin_bytes: &[u8],
+    args: &[String],
+    env_overrides: &[(String, String)],
     run_hash: &str,
     stdout_pipe: OutputPipe,
     stderr_pipe: OutputPipe,
-    audit: &mut AuditLog,
+    audit: &Arc<Mutex<AuditLog>>,
 ) -> Result<WasiCtxBuilder> {
     let mut builder = WasiCtxBuilder::new();
     if !stdin_bytes.is_empty() {
         builder.stdin(MemoryInputPipe::new(Bytes::copy_from_slice(stdin_bytes)));
+    }
+    for arg in args {
+        builder.arg(arg);
     }
     builder.stdout(stdout_pipe);
     builder.stderr(stderr_pipe);
@@ -730,6 +848,24 @@ fn build_wasi_builder(
             builder.allow_tcp(true);
             builder.allow_udp(true);
             builder.allow_ip_name_lookup(true);
+
+            let allowlist = net_policy.allow.clone();
+            if !allowlist.is_empty() {
+                builder.socket_addr_check(move |addr, _use| {
+                    for entry in &allowlist {
+                        if !entry.starts_with('*') {
+                            if let Ok(addrs) =
+                                std::net::ToSocketAddrs::to_socket_addrs(entry.as_str())
+                            {
+                                if addrs.into_iter().any(|a| a.ip() == addr.ip()) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    false
+                });
+            }
         }
         NetOutbound::Deny => {
             builder.socket_addr_check(|_, _| false);
@@ -741,14 +877,16 @@ fn build_wasi_builder(
 
     let env_keys = BTreeSet::from_iter(policy.env.iter().cloned());
     for key in env_keys {
-        if let Ok(value) = std::env::var(&key) {
+        if let Some((_, val)) = env_overrides.iter().find(|(k, _)| k == &key) {
+            builder.env(&key, val);
+        } else if let Ok(value) = std::env::var(&key) {
             builder.env(&key, &value);
         } else {
-            audit.push(AuditEvent::PolicyDenied {
+            let _ = audit.lock().unwrap().push(AuditEvent::PolicyDenied {
                 run_hash: run_hash.to_string(),
                 capability: "env".to_string(),
                 detail: format!("requested environment variable is unavailable: {key}"),
-            })?;
+            });
         }
     }
 
@@ -768,6 +906,12 @@ fn build_wasi_builder(
     }
 
     for path in &policy.fs_write {
+        if policy.fs_read.contains(path) {
+            return Err(anyhow!(
+                "path {} cannot be in both fs_read and fs_write",
+                path.display()
+            ));
+        }
         add_preopen(
             &mut builder,
             app_dir,
@@ -791,7 +935,7 @@ fn add_preopen(
     requested: &Path,
     spec: PreopenSpec<'_>,
     run_hash: &str,
-    audit: &mut AuditLog,
+    audit: &Arc<Mutex<AuditLog>>,
 ) -> Result<()> {
     let resolved = resolve_path(app_dir, requested).with_context(|| {
         format!(
@@ -802,11 +946,11 @@ fn add_preopen(
     })?;
 
     if !resolved.is_dir() {
-        audit.push(AuditEvent::PolicyDenied {
+        let _ = audit.lock().unwrap().push(AuditEvent::PolicyDenied {
             run_hash: run_hash.to_string(),
             capability: spec.capability.to_string(),
             detail: format!("preopen path is not a directory: {}", resolved.display()),
-        })?;
+        });
         return Err(anyhow!(
             "preopen path is not a directory: {}",
             resolved.display()
@@ -840,67 +984,44 @@ fn resolve_path(app_dir: &Path, requested: &Path) -> Result<PathBuf> {
     } else {
         app_dir.join(requested)
     };
-    candidate
+    let resolved = candidate
         .canonicalize()
-        .with_context(|| format!("failed to canonicalize {}", candidate.display()))
+        .with_context(|| format!("failed to canonicalize {}", candidate.display()))?;
+
+    let canonical_app_dir = app_dir
+        .canonicalize()
+        .with_context(|| format!("failed to canonicalize app_dir {}", app_dir.display()))?;
+
+    if !resolved.starts_with(&canonical_app_dir) {
+        return Err(anyhow!(
+            "path {} resolves outside of app_dir",
+            requested.display()
+        ));
+    }
+
+    Ok(resolved)
 }
 
 fn pipe_to_string(pipe: &OutputPipe, name: &str) -> Result<String> {
     String::from_utf8(pipe.contents()).with_context(|| format!("{name} is not valid utf-8"))
 }
 
-fn emit_stdio_audit(
-    output: &str,
-    stdout: bool,
-    run_hash: &str,
-    audit: &mut AuditLog,
-) -> Result<()> {
-    for line in output.lines() {
-        if stdout {
-            audit.push(AuditEvent::Stdout {
-                run_hash: run_hash.to_string(),
-                line: line.to_string(),
-            })?;
-        } else {
-            audit.push(AuditEvent::Stderr {
-                run_hash: run_hash.to_string(),
-                line: line.to_string(),
-            })?;
-        }
-    }
-    Ok(())
-}
-
 fn normalize_path_for_audit(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn compute_run_hash(wasm_bytes: &[u8], policy_manifest: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"shar-run-v1");
-    hash_section(&mut hasher, b"version", SHAR_VERSION.as_bytes());
-    hash_section(&mut hasher, b"policy", policy_manifest);
-    hash_section(&mut hasher, b"wasm", wasm_bytes);
-    format!("{:x}", hasher.finalize())
-}
-
-fn hash_section(hasher: &mut Sha256, label: &[u8], payload: &[u8]) {
-    hasher.update((label.len() as u64).to_le_bytes());
-    hasher.update(label);
-    hasher.update((payload.len() as u64).to_le_bytes());
-    hasher.update(payload);
-}
-
 #[cfg(test)]
 mod tests {
-    use super::compute_run_hash;
+    use crate::hash::compute_run_hash;
 
     #[test]
     fn same_input_produces_same_run_hash() {
         let wasm = br#"\0asmtest"#;
-        let policy = br#"fs_read = []"#;
+        let policy = b"env = [\"A\"]";
+
         let one = compute_run_hash(wasm, policy);
         let two = compute_run_hash(wasm, policy);
+
         assert_eq!(one, two);
     }
 }

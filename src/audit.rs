@@ -1,3 +1,4 @@
+use crate::runner::OptFormat;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
@@ -48,14 +49,55 @@ pub enum AuditEvent {
     },
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct AuditLog {
-    lines: Vec<String>,
+    format: OptFormat,
+    pub lines: Vec<String>,
+}
+
+impl Default for AuditLog {
+    fn default() -> Self {
+        Self {
+            format: OptFormat::Jsonl,
+            lines: Vec::new(),
+        }
+    }
 }
 
 impl AuditLog {
+    pub fn new(format: OptFormat) -> Self {
+        Self {
+            format,
+            lines: Vec::new(),
+        }
+    }
+
     pub fn push(&mut self, event: AuditEvent) -> Result<()> {
         let line = serde_json::to_string(&event).context("failed to serialize audit event")?;
+
+        match self.format {
+            OptFormat::Jsonl => {
+                println!("{}", line);
+            }
+            OptFormat::Human => match &event {
+                AuditEvent::Stdout { line, .. } => println!("{}", line),
+                AuditEvent::Stderr { line, .. } => eprintln!("{}", line),
+                AuditEvent::Start { .. } => eprintln!("[Audit] Started"),
+                AuditEvent::Exit { code, .. } => eprintln!("[Audit] Exit code: {}", code),
+                AuditEvent::Error { reason, .. } => eprintln!("[Error] {}", reason),
+                AuditEvent::PolicyDenied {
+                    capability, detail, ..
+                } => eprintln!("[Denied] {} - {}", capability, detail),
+                AuditEvent::LimitHit { kind, .. } => eprintln!("[Limit Hit] {}", kind),
+                AuditEvent::LimitUnenforced { kind, .. } => {
+                    eprintln!("[Limit Unenforced] {}", kind)
+                }
+                AuditEvent::NetUnenforced { detail, .. } => {
+                    eprintln!("[Net Unenforced] {}", detail)
+                }
+            },
+        }
+
         self.lines.push(line);
         Ok(())
     }

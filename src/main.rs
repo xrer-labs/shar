@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
+use shar::runner::OptFormat;
 use shar::signature::{sign_app, verify_app, VerificationOptions};
-use shar::{run_app_with_verification, RunResult};
+use shar::{run_app_with_verification, RunOptions, RunResult};
+use std::io::{IsTerminal, Read};
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +18,7 @@ struct OciConfig {
 #[serde(deny_unknown_fields)]
 struct OciProcess {
     args: Option<Vec<String>>,
+    env: Option<Vec<String>>,
 }
 
 fn main() {
@@ -40,9 +43,24 @@ fn handle_run(args: &[String]) -> i32 {
 
     let mut require_signature = false;
     let mut pubkey = None;
+    let mut format = OptFormat::Jsonl;
     while let Some(flag) = iter.next() {
         match flag.as_str() {
             "--require-signature" => require_signature = true,
+            "--format" => {
+                let Some(value) = iter.next() else {
+                    eprintln!("--format requires a value (jsonl or human)");
+                    return 2;
+                };
+                match value.as_str() {
+                    "jsonl" => format = OptFormat::Jsonl,
+                    "human" => format = OptFormat::Human,
+                    _ => {
+                        eprintln!("unknown format: {}", value);
+                        return 2;
+                    }
+                }
+            }
             "--pub" => {
                 let Some(value) = iter.next() else {
                     eprintln!("--pub requires a value");
@@ -75,9 +93,24 @@ fn handle_run(args: &[String]) -> i32 {
         None
     };
 
-    match run_app_with_verification(Path::new(app_dir), verification) {
+    let mut stdin_bytes = Vec::new();
+    if !std::io::stdin().is_terminal() {
+        std::io::stdin().read_to_end(&mut stdin_bytes).ok();
+    }
+
+    let options = RunOptions {
+        stdin: stdin_bytes,
+        verification,
+        format,
+        args: Vec::new(),
+        env: Vec::new(),
+    };
+
+    match run_app_with_verification(Path::new(app_dir), options) {
         Ok(result) => {
-            print!("{}", result.audit_jsonl);
+            if format == OptFormat::Jsonl {
+                print!("{}", result.audit_jsonl);
+            }
             result.exit_code
         }
         Err(err) => {
@@ -198,7 +231,37 @@ fn run_oci(bundle_dir: &str) -> Result<RunResult> {
     let app_dir = resolve_app_dir(bundle_dir, &config, &annotations)?;
     validate_policy_annotation(bundle_dir, &annotations, &app_dir)?;
 
-    run_app_with_verification(&app_dir, None)
+    let mut stdin_bytes = Vec::new();
+    if !std::io::stdin().is_terminal() {
+        std::io::stdin().read_to_end(&mut stdin_bytes).ok();
+    }
+
+    let oci_args = config
+        .process
+        .as_ref()
+        .and_then(|p| p.args.clone())
+        .unwrap_or_default();
+    let oci_env_raw = config
+        .process
+        .as_ref()
+        .and_then(|p| p.env.clone())
+        .unwrap_or_default();
+    let mut oci_env = Vec::new();
+    for e in oci_env_raw {
+        if let Some((k, v)) = e.split_once('=') {
+            oci_env.push((k.to_string(), v.to_string()));
+        }
+    }
+
+    let options = RunOptions {
+        stdin: stdin_bytes,
+        verification: None,
+        format: OptFormat::Jsonl,
+        args: oci_args,
+        env: oci_env,
+    };
+
+    run_app_with_verification(&app_dir, options)
 }
 
 fn resolve_app_dir(
@@ -278,7 +341,7 @@ fn resolve_relative_path(bundle_dir: &Path, rel: &str, field: &str) -> Result<Pa
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: shar run <app_dir> [--require-signature --pub <ed25519_public_key_file>]\n       shar sign <app_dir> --key <ed25519_private_key_file>\n       shar verify <app_dir> --pub <ed25519_public_key_file>\n       shar oci run <bundle_dir>"
+        "usage: shar run <app_dir> [--require-signature --pub <ed25519_public_key_file>] [--format <jsonl|human>]\n       shar sign <app_dir> --key <ed25519_private_key_file>\n       shar verify <app_dir> --pub <ed25519_public_key_file>\n       shar oci run <bundle_dir>"
     );
     2
 }

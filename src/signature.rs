@@ -4,7 +4,8 @@ use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use sha2::{Digest, Sha256};
+
+use crate::hash;
 
 const WASM_FILE: &str = "app.wasm";
 const POLICY_FILE: &str = "policy.toml";
@@ -89,10 +90,7 @@ fn compute_digest(app_dir: &Path) -> Result<[u8; 32]> {
     let policy = std::fs::read(&policy_path)
         .with_context(|| format!("failed to read policy: {}", policy_path.display()))?;
 
-    let mut hasher = Sha256::new();
-    hasher.update(&wasm);
-    hasher.update(&policy);
-    let digest = hasher.finalize();
+    let digest = hash::compute_digest(&wasm, &policy);
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     Ok(out)
@@ -115,11 +113,27 @@ fn read_signature(app_dir: &Path) -> Result<Signature> {
 fn read_key_bytes(path: &Path, label: &str, len: usize) -> Result<[u8; 32]> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read {label}: {}", path.display()))?;
+
+    let trimmed = raw.trim();
+    // Strip PEM headers and whitespaces if present
+    let base64_data = if trimmed.starts_with("-----BEGIN") {
+        trimmed
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect::<String>()
+    } else {
+        trimmed.to_string()
+    };
+    let base64_data = base64_data.replace(|c: char| c.is_whitespace(), "");
+
     let decoded = STANDARD
-        .decode(raw.trim())
+        .decode(&base64_data)
         .with_context(|| format!("failed to decode base64 {label}"))?;
     if decoded.len() != len {
-        return Err(anyhow!("{label} must be {len} bytes"));
+        return Err(anyhow!(
+            "{label} must be {len} bytes, got {}",
+            decoded.len()
+        ));
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&decoded);

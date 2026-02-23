@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod hash;
 pub mod policy;
 pub mod runner;
 pub mod signature;

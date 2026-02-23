@@ -1,0 +1,246 @@
+﻿cargo :    Compiling 
+wasmtime-fiber v20.0.2
+строка:1 знак:1
++ cargo check --color 
+never 2>&1 | Out-File 
+-Encoding utf8 
+error.txt
++ ~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~
+    + CategoryInfo     
+         : NotSpecifi  
+  ed: (   Compiling    
+ wasmtime-fiber v20    
+.0.2:String) [], R    
+emoteException
+    + FullyQualifiedEr 
+   rorId : NativeComm  
+  andError
+ 
+   Compiling 
+wasmtime-runtime 
+v20.0.2
+warning: 
+wasmtime-fiber@20.0.2: 
+Compiler family 
+detection failed due 
+to error: 
+ToolNotFound: failed 
+to find tool 
+"gcc.exe": program not 
+found (see https://docs
+.rs/cc/latest/cc/#compi
+le-time-requirements 
+for help)
+error: failed to run 
+custom build command 
+for `wasmtime-fiber 
+v20.0.2`
+
+Caused by:
+  process didn't exit 
+successfully: `C:\Users
+\hoyo8\Documents\projec
+ts\SHAR\target\debug\bu
+ild\wasmtime-fiber-cbd8
+1d5bfff5b939\build-scri
+pt-build` (exit code: 
+1)
+  --- stdout
+  cargo:rerun-if-change
+d=src/windows.c
+  OUT_DIR = Some(C:\Use
+rs\hoyo8\Documents\proj
+ects\SHAR\target\debug\
+build\wasmtime-fiber-8f
+5ddc8ce0810e72\out)
+  OPT_LEVEL = Some(0)
+  TARGET = Some(x86_64-
+pc-windows-gnu)
+  CARGO_ENCODED_RUSTFLA
+GS = Some()
+  HOST = Some(x86_64-pc
+-windows-gnu)
+  cargo:rerun-if-env-ch
+anged=CC_x86_64-pc-wind
+ows-gnu
+  CC_x86_64-pc-windows-
+gnu = None
+  cargo:rerun-if-env-ch
+anged=CC_x86_64_pc_wind
+ows_gnu
+  CC_x86_64_pc_windows_
+gnu = None
+  cargo:rerun-if-env-ch
+anged=HOST_CC
+  HOST_CC = None
+  cargo:rerun-if-env-ch
+anged=CC
+  CC = None
+  cargo:rerun-if-env-ch
+anged=CC_ENABLE_DEBUG_O
+UTPUT
+  
+cargo:warning=Compiler 
+family detection 
+failed due to error: 
+ToolNotFound: failed 
+to find tool 
+"gcc.exe": program not 
+found (see https://docs
+.rs/cc/latest/cc/#compi
+le-time-requirements 
+for help)
+  RUSTC_WRAPPER = None
+  cargo:rerun-if-env-ch
+anged=CRATE_CC_NO_DEFAU
+LTS
+  CRATE_CC_NO_DEFAULTS 
+= None
+  DEBUG = Some(true)
+  CARGO_CFG_TARGET_FEAT
+URE = Some(cmpxchg16b,f
+xsr,sse,sse2,sse3)
+  cargo:rerun-if-env-ch
+anged=CFLAGS
+  CFLAGS = None
+  cargo:rerun-if-env-ch
+anged=HOST_CFLAGS
+  HOST_CFLAGS = None
+  cargo:rerun-if-env-ch
+anged=CFLAGS_x86_64_pc_
+windows_gnu
+  CFLAGS_x86_64_pc_wind
+ows_gnu = None
+  cargo:rerun-if-env-ch
+anged=CFLAGS_x86_64-pc-
+windows-gnu
+  CFLAGS_x86_64-pc-wind
+ows-gnu = None
+
+  --- stderr
+
+
+  error occurred in 
+cc-rs: failed to find 
+tool "gcc.exe": 
+program not found (see 
+https://docs.rs/cc/late
+st/cc/#compile-time-req
+uirements for help)
+
+
+warning: build failed, 
+waiting for other jobs 
+to finish...
+warning: wasmtime-runti
+me@20.0.2: Compiler 
+family detection 
+failed due to error: 
+ToolNotFound: failed 
+to find tool 
+"gcc.exe": program not 
+found (see https://docs
+.rs/cc/latest/cc/#compi
+le-time-requirements 
+for help)
+error: failed to run 
+custom build command 
+for `wasmtime-runtime 
+v20.0.2`
+
+Caused by:
+  process didn't exit 
+successfully: `C:\Users
+\hoyo8\Documents\projec
+ts\SHAR\target\debug\bu
+ild\wasmtime-runtime-5a
+c8abb133fd2a40\build-sc
+ript-build` (exit 
+code: 1)
+  --- stdout
+  cargo:rerun-if-change
+d=build.rs
+  cargo:rerun-if-change
+d=src/helpers.c
+  OUT_DIR = Some(C:\Use
+rs\hoyo8\Documents\proj
+ects\SHAR\target\debug\
+build\wasmtime-runtime-
+305b079a7bee74d2\out)
+  OPT_LEVEL = Some(0)
+  TARGET = Some(x86_64-
+pc-windows-gnu)
+  CARGO_ENCODED_RUSTFLA
+GS = Some()
+  HOST = Some(x86_64-pc
+-windows-gnu)
+  cargo:rerun-if-env-ch
+anged=CC_x86_64-pc-wind
+ows-gnu
+  CC_x86_64-pc-windows-
+gnu = None
+  cargo:rerun-if-env-ch
+anged=CC_x86_64_pc_wind
+ows_gnu
+  CC_x86_64_pc_windows_
+gnu = None
+  cargo:rerun-if-env-ch
+anged=HOST_CC
+  HOST_CC = None
+  cargo:rerun-if-env-ch
+anged=CC
+  CC = None
+  cargo:rerun-if-env-ch
+anged=CC_ENABLE_DEBUG_O
+UTPUT
+  
+cargo:warning=Compiler 
+family detection 
+failed due to error: 
+ToolNotFound: failed 
+to find tool 
+"gcc.exe": program not 
+found (see https://docs
+.rs/cc/latest/cc/#compi
+le-time-requirements 
+for help)
+  RUSTC_WRAPPER = None
+  cargo:rerun-if-env-ch
+anged=CRATE_CC_NO_DEFAU
+LTS
+  CRATE_CC_NO_DEFAULTS 
+= None
+  DEBUG = Some(true)
+  CARGO_CFG_TARGET_FEAT
+URE = Some(cmpxchg16b,f
+xsr,sse,sse2,sse3)
+  cargo:rerun-if-env-ch
+anged=CFLAGS
+  CFLAGS = None
+  cargo:rerun-if-env-ch
+anged=HOST_CFLAGS
+  HOST_CFLAGS = None
+  cargo:rerun-if-env-ch
+anged=CFLAGS_x86_64_pc_
+windows_gnu
+  CFLAGS_x86_64_pc_wind
+ows_gnu = None
+  cargo:rerun-if-env-ch
+anged=CFLAGS_x86_64-pc-
+windows-gnu
+  CFLAGS_x86_64-pc-wind
+ows-gnu = None
+
+  --- stderr
+
+
+  error occurred in 
+cc-rs: failed to find 
+tool "gcc.exe": 
+program not found (see 
+https://docs.rs/cc/late
+st/cc/#compile-time-req
+uirements for help)
+
+
